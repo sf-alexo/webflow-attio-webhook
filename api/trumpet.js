@@ -6,6 +6,7 @@
  *
  * B) Attio record.created (Companies) → create SendTrumpet Pod
  *    "{Company Name} <> Accton", then set sendtrumpet_pod_url
+ *    Currently disabled via ATTIO_COMPANY_POD_PROVISIONING_ENABLED.
  *
  * Point both SendTrumpet and Attio webhooks at this same URL.
  * Payload shape decides which path runs.
@@ -19,6 +20,9 @@ const ATTIO_POD_URL_ATTRIBUTE = "sendtrumpet_pod_url";
 const ATTIO_LAST_POD_ACTIVITY_ATTRIBUTE = "last_pod_activity";
 const POD_NAME_SUFFIX =
   process.env.TRUMPET_POD_NAME_SUFFIX?.trim() || " <> Accton";
+
+/** Path B: Attio Company created → provision SendTrumpet Pod. Flip to true to re-enable. */
+const ATTIO_COMPANY_POD_PROVISIONING_ENABLED = false;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -635,6 +639,18 @@ async function provisionPodForCompany(attioApiKey, trumpetConfig, recordId) {
 }
 
 async function handleAttioCompanyCreated(res, body) {
+  if (!ATTIO_COMPANY_POD_PROVISIONING_ENABLED) {
+    console.log("Attio → Trumpet pod provisioning disabled; acknowledging only", {
+      eventCount: extractAttioEvents(body).length,
+    });
+    return res.status(200).json({
+      received: true,
+      source: "attio",
+      disabled: true,
+      reason: "ATTIO_COMPANY_POD_PROVISIONING_ENABLED is false",
+    });
+  }
+
   const attioApiKey = process.env.ATTIO_API_KEY;
   const trumpetApiKey = process.env.TRUMPET_API_KEY;
   const templateId = process.env.TRUMPET_TEMPLATE_ID;
