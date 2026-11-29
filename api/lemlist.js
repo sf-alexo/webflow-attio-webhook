@@ -3,8 +3,8 @@
  * POST /api/lemlist
  *
  * Events:
- * - aircallEnded: logs a phone_calls activity on the matched Person
- *   (even when missed / no transcript)
+ * - aircallEnded: logs a phone_calls activity and a call-summary Note
+ *   on the matched Person (even when missed / no transcript)
  * - callTranscriptDone: logs the activity (idempotent) and saves the
  *   original transcript as a markdown Note on the Person
  *
@@ -18,6 +18,9 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LEMLIST_API_BASE = "https://api.lemlist.com/api";
 const ATTIO_API_BASE = "https://api.attio.com/v2";
 const ATTIO_PHONE_CALLS_ACTIVITY = "phone_calls";
+
+/** Create Attio phone_calls activity records. Flip to true to re-enable. */
+const ATTIO_PHONE_CALL_ACTIVITY_ENABLED = false;
 
 const LANGUAGE_LABELS = {
   en: "English",
@@ -524,23 +527,27 @@ function formatProvider(provider) {
   return p.charAt(0).toUpperCase() + p.slice(1);
 }
 
+function callLabelFromOutcome(outcome) {
+  if (outcome === "No answer") return "Missed call";
+  if (outcome === "Left voicemail") return "Voicemail";
+  return "Call";
+}
+
 function buildNoteTitle({ activityId, startedAt, createdAt }) {
   const displayDate = formatDisplayDate(startedAt || createdAt);
   return `Call Transcript - ${displayDate} (${activityId})`;
 }
 
-function buildPhoneCallTitle({ activityId, activity, call }) {
+function buildCallSummaryNoteTitle({ activityId, activity, call }) {
   const startedAt =
     call?.startedAt || activity?.startedAt || activity?.createdAt;
   const displayDate = formatDisplayDate(startedAt);
   const outcome = mapAttioOutcome(activity, call);
-  const label =
-    outcome === "No answer"
-      ? "Missed call"
-      : outcome === "Left voicemail"
-        ? "Voicemail"
-        : "Call";
-  return `${label} - ${displayDate} (${activityId})`;
+  return `${callLabelFromOutcome(outcome)} - ${displayDate} (${activityId})`;
+}
+
+function buildPhoneCallTitle({ activityId, activity, call }) {
+  return buildCallSummaryNoteTitle({ activityId, activity, call });
 }
 
 function buildPhoneCallValues({ activityId, activity, call, personRecordId }) {
@@ -659,6 +666,69 @@ function formatTranscriptNote({ activityId, activity, call, transcription }) {
   };
 }
 
+function buildCallSummaryNoteContent({ activity, call }) {
+  const startedAt =
+    call?.startedAt || activity?.startedAt || activity?.createdAt;
+  const direction = call?.direction || activity?.direction;
+  const duration = call?.duration ?? activity?.duration;
+  const outcome = mapAttioOutcome(activity, call) || "Unknown";
+  const caller =
+    activity?.sendUserName ||
+    activity?.userName ||
+    call?.userName ||
+    "Unknown";
+  const callerPhone =
+    call?.from || activity?.aircallPhone || activity?.from || "Unknown";
+  const contactPhone =
+    call?.to ||
+    activity?.leadPhone ||
+    activity?.phone ||
+    activity?.to ||
+    "Unknown";
+  const provider = formatProvider(
+    call?.phoneProvider || activity?.phoneProvider
+  );
+  const contactName = [activity?.firstName, activity?.lastName]
+    .filter((part) => typeof part === "string" && part.trim())
+    .join(" ")
+    .trim();
+
+  const lines = [
+    `# ${callLabelFromOutcome(mapAttioOutcome(activity, call))}`,
+    "",
+    `**Date:** ${formatDisplayDate(startedAt)}`,
+    `**Direction:** ${formatDirection(direction)}`,
+    `**Duration:** ${formatDuration(duration)}`,
+    `**Outcome:** ${outcome}`,
+    `**Caller:** ${caller}`,
+    `**Phone:** ${callerPhone}`,
+    `**Contact Phone:** ${contactPhone}`,
+    `**Provider:** ${provider}`,
+  ];
+
+  if (contactName) {
+    lines.push(`**Contact:** ${contactName}`);
+  }
+  if (typeof activity?.email === "string" && activity.email.trim()) {
+    lines.push(`**Email:** ${activity.email.trim()}`);
+  }
+
+  lines.push("", "_No transcript available for this call._");
+
+  return lines.join("\n");
+}
+
+function formatCallSummaryNote({ activityId, activity, call }) {
+  const startedAt =
+    call?.startedAt || activity?.startedAt || activity?.createdAt;
+  return {
+    title: buildCallSummaryNoteTitle({ activityId, activity, call }),
+    content: buildCallSummaryNoteContent({ activity, call }),
+    format: "markdown",
+    createdAt: typeof startedAt === "string" ? startedAt : undefined,
+  };
+}
+
 function hasTranscript(transcription) {
   if (!transcription || typeof transcription !== "object") return false;
   const text =
@@ -669,11 +739,17 @@ function hasTranscript(transcription) {
   return Boolean(text || utterances);
 }
 
-function noteAlreadyExists(notes, activityId) {
+/**
+ * kind: "transcript" | "call"
+ * Transcript and call-summary notes can both exist for the same activity id.
+ */
+function noteAlreadyExists(notes, activityId, kind) {
   if (!Array.isArray(notes) || !activityId) return false;
   return notes.some((note) => {
     const title = note?.title;
-    return typeof title === "string" && title.includes(activityId);
+    if (typeof title !== "string" || !title.includes(activityId)) return false;
+    const isTranscript = title.includes("Call Transcript");
+    return kind === "transcript" ? isTranscript : !isTranscript;
   });
 }
 
@@ -714,7 +790,8 @@ export default async function handler(req, res) {
       ? activity.contactId.trim()
       : null;
   const transcription = body.transcription;
-  const wantsNote = isCallTranscriptDone(body.type) && hasTranscript(transcription);
+  const hasTranscriptContent = hasTranscript(transcription);
+  const noteKind = hasTranscriptContent ? "transcript" : "call";
 
   if (!activityId) {
     console.error("Lemlist webhook: missing activity ID", {
@@ -723,8 +800,7 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: "Missing activity ID" });
   }
 
-  // Transcript event without transcript content: still log the call activity.
-  if (isCallTranscriptDone(body.type) && !hasTranscript(transcription)) {
+  if (isCallTranscriptDone(body.type) && !hasTranscriptContent) {
     console.log("Lemlist webhook: transcript event without content", {
       activityId,
     });
@@ -817,68 +893,44 @@ export default async function handler(req, res) {
       });
     }
 
-    // --- Phone call activity (always) ---
+    // --- Phone call activity (optional; disabled by default) ---
     let phoneCallRecordId = null;
     let phoneCallCreated = false;
-    try {
-      const existingCall = await findPhoneCallByActivityId(
-        attioApiKey,
-        activityId
-      );
-      if (existingCall) {
-        phoneCallRecordId = existingCall?.id?.record_id ?? null;
-        console.log("Lemlist webhook: phone call activity already exists", {
-          activityId,
-          personRecordId: match.recordId,
-          phoneCallRecordId,
-        });
-      } else {
-        const values = buildPhoneCallValues({
-          activityId,
-          activity: activity || {},
-          call,
-          personRecordId: match.recordId,
-        });
-        const createdCall = await createPhoneCallActivity(attioApiKey, values);
-        phoneCallRecordId = createdCall?.data?.id?.record_id ?? null;
-        phoneCallCreated = true;
-        console.log("Lemlist webhook: phone call activity created", {
-          activityId,
-          personRecordId: match.recordId,
-          phoneCallRecordId,
-          outcome: values.outcome,
-        });
-      }
-    } catch (err) {
-      console.error("Attio phone call activity failed", {
-        activityId,
-        personRecordId: match.recordId,
-        status: err.status,
-        details: err.details,
-        message: err.message,
-      });
-      return res.status(502).json({
-        error: "Attio API error",
-        activityId,
-        step: "create_phone_call",
-      });
-    }
-
-    // --- Transcript note (only when present) ---
-    let noteId = null;
-    let noteCreated = false;
-    let noteAlreadyExisted = false;
-
-    if (wantsNote) {
-      let existingNotes;
+    if (ATTIO_PHONE_CALL_ACTIVITY_ENABLED) {
       try {
-        existingNotes = await listNotesForRecord(
+        const existingCall = await findPhoneCallByActivityId(
           attioApiKey,
-          "people",
-          match.recordId
+          activityId
         );
+        if (existingCall) {
+          phoneCallRecordId = existingCall?.id?.record_id ?? null;
+          console.log("Lemlist webhook: phone call activity already exists", {
+            activityId,
+            personRecordId: match.recordId,
+            phoneCallRecordId,
+          });
+        } else {
+          const values = buildPhoneCallValues({
+            activityId,
+            activity: activity || {},
+            call,
+            personRecordId: match.recordId,
+          });
+          const createdCall = await createPhoneCallActivity(
+            attioApiKey,
+            values
+          );
+          phoneCallRecordId = createdCall?.data?.id?.record_id ?? null;
+          phoneCallCreated = true;
+          console.log("Lemlist webhook: phone call activity created", {
+            activityId,
+            personRecordId: match.recordId,
+            phoneCallRecordId,
+            outcome: values.outcome,
+          });
+        }
       } catch (err) {
-        console.error("Attio list notes failed", {
+        console.error("Attio phone call activity failed", {
           activityId,
           personRecordId: match.recordId,
           status: err.status,
@@ -888,58 +940,99 @@ export default async function handler(req, res) {
         return res.status(502).json({
           error: "Attio API error",
           activityId,
-          step: "list_notes",
+          step: "create_phone_call",
+        });
+      }
+    } else {
+      console.log("Lemlist webhook: phone call activity skipped (disabled)", {
+        activityId,
+        personRecordId: match.recordId,
+      });
+    }
+
+    // --- Note: transcript when available, otherwise call summary ---
+    let noteId = null;
+    let noteCreated = false;
+    let noteAlreadyExisted = false;
+
+    let existingNotes;
+    try {
+      existingNotes = await listNotesForRecord(
+        attioApiKey,
+        "people",
+        match.recordId
+      );
+    } catch (err) {
+      console.error("Attio list notes failed", {
+        activityId,
+        personRecordId: match.recordId,
+        status: err.status,
+        details: err.details,
+        message: err.message,
+      });
+      return res.status(502).json({
+        error: "Attio API error",
+        activityId,
+        step: "list_notes",
+        phoneCallRecordId,
+        phoneCallCreated,
+      });
+    }
+
+    if (noteAlreadyExists(existingNotes, activityId, noteKind)) {
+      noteAlreadyExisted = true;
+      console.log("Lemlist webhook: note already exists", {
+        activityId,
+        personRecordId: match.recordId,
+        noteKind,
+      });
+    } else {
+      const note = hasTranscriptContent
+        ? formatTranscriptNote({
+            activityId,
+            activity: activity || {},
+            call,
+            transcription,
+          })
+        : formatCallSummaryNote({
+            activityId,
+            activity: activity || {},
+            call,
+          });
+
+      try {
+        const created = await createPersonNote(
+          attioApiKey,
+          match.recordId,
+          note,
+          note.createdAt
+        );
+        noteId = created?.data?.id?.note_id ?? null;
+        noteCreated = true;
+        console.log("Lemlist webhook: note created", {
+          activityId,
+          contactId,
+          personRecordId: match.recordId,
+          matchedBy: match.matchedBy,
+          noteKind,
+          noteId,
+        });
+      } catch (err) {
+        console.error("Attio create note failed", {
+          activityId,
+          personRecordId: match.recordId,
+          noteKind,
+          status: err.status,
+          details: err.details,
+          message: err.message,
+        });
+        return res.status(502).json({
+          error: "Attio API error",
+          activityId,
+          step: "create_note",
           phoneCallRecordId,
           phoneCallCreated,
         });
-      }
-
-      if (noteAlreadyExists(existingNotes, activityId)) {
-        noteAlreadyExisted = true;
-        console.log("Lemlist webhook: note already exists", {
-          activityId,
-          personRecordId: match.recordId,
-        });
-      } else {
-        const note = formatTranscriptNote({
-          activityId,
-          activity: activity || {},
-          call,
-          transcription,
-        });
-
-        try {
-          const created = await createPersonNote(
-            attioApiKey,
-            match.recordId,
-            note,
-            note.createdAt
-          );
-          noteId = created?.data?.id?.note_id ?? null;
-          noteCreated = true;
-          console.log("Lemlist webhook: note created", {
-            activityId,
-            contactId,
-            personRecordId: match.recordId,
-            matchedBy: match.matchedBy,
-            noteId,
-          });
-        } catch (err) {
-          console.error("Attio create note failed", {
-            activityId,
-            personRecordId: match.recordId,
-            status: err.status,
-            details: err.details,
-            message: err.message,
-          });
-          return res.status(502).json({
-            error: "Attio API error",
-            activityId,
-            step: "create_note",
-            phoneCallRecordId,
-            phoneCallCreated,
-          });
-        }
       }
     }
 
@@ -954,7 +1047,8 @@ export default async function handler(req, res) {
       noteId,
       noteCreated,
       noteAlreadyExisted,
-      transcriptProcessed: wantsNote,
+      noteKind,
+      transcriptProcessed: hasTranscriptContent,
     });
   } catch (err) {
     console.error("Lemlist webhook: unexpected error", {
