@@ -448,15 +448,12 @@ async function createRegistrationGtmSignal(res, formData, apiKey, event) {
     });
   }
 
-  const createdAt = new Date().toISOString();
-
   const values = {
     name: signalName,
     source: { option: GTM_SIGNAL_SOURCE },
     level: { option: GTM_SIGNAL_LEVEL },
     signal_type: { option: GTM_SIGNAL_TYPE },
     campaign: signalCampaign,
-    occurred_at: createdAt,
     person: [
       {
         target_object: "people",
@@ -512,7 +509,6 @@ async function createRegistrationGtmSignal(res, formData, apiKey, event) {
     signalType: GTM_SIGNAL_TYPE,
     campaign: signalCampaign,
     personCampaign: personCompanyCampaign,
-    occurredAt: createdAt,
     personRecordId,
     companyRecordId,
     ...campaignUpdates,
@@ -527,7 +523,6 @@ async function createRegistrationGtmSignal(res, formData, apiKey, event) {
     signalType: GTM_SIGNAL_TYPE,
     campaign: signalCampaign,
     personCampaign: personCompanyCampaign,
-    occurredAt: createdAt,
     personRecordId,
     companyRecordId,
     ...campaignUpdates,

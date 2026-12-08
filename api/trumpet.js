@@ -329,7 +329,6 @@ async function createGtmSignal(apiKey, {
   signalName,
   signalType,
   level,
-  occurredAt,
   personRecordId,
   companyRecordId,
 }) {
@@ -338,7 +337,6 @@ async function createGtmSignal(apiKey, {
     source: { option: GTM_SIGNAL_SOURCE },
     level: { option: level },
     signal_type: { option: signalType },
-    occurred_at: occurredAt,
   };
 
   if (personRecordId) {
@@ -392,7 +390,6 @@ async function resolvePodVisitSignal(apiKey, {
   podId,
   eventId,
   level,
-  occurredAt,
   personRecordId,
   companyRecordId,
 }) {
@@ -422,7 +419,6 @@ async function resolvePodVisitSignal(apiKey, {
       signalName,
       signalType: SIGNAL_TYPE_FIRST_VISIT,
       level,
-      occurredAt,
       personRecordId,
       companyRecordId,
     });
@@ -481,7 +477,6 @@ async function resolvePodVisitSignal(apiKey, {
     signalName,
     signalType: SIGNAL_TYPE_THREE_VISITS,
     level,
-    occurredAt,
     personRecordId,
     companyRecordId,
   });
@@ -502,7 +497,6 @@ async function createEngagementGtmSignal(apiKey, {
   podId,
   eventId,
   level,
-  occurredAt,
   personRecordId,
   companyRecordId,
 }) {
@@ -528,7 +522,6 @@ async function createEngagementGtmSignal(apiKey, {
     signalName,
     signalType,
     level,
-    occurredAt,
     personRecordId,
     companyRecordId,
   });
@@ -1260,7 +1253,6 @@ export default async function handler(req, res) {
             podId,
             eventId,
             level,
-            occurredAt: activityDate,
             personRecordId,
             companyRecordId: company.recordId,
           });
@@ -1271,7 +1263,6 @@ export default async function handler(req, res) {
             podId,
             eventId,
             level,
-            occurredAt: activityDate,
             personRecordId,
             companyRecordId: company.recordId,
           });
@@ -1282,7 +1273,6 @@ export default async function handler(req, res) {
             podId,
             eventId,
             level,
-            occurredAt: activityDate,
             personRecordId,
             companyRecordId: company.recordId,
           });
