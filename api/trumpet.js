@@ -1,8 +1,9 @@
 /**
  * Combined webhook endpoint: POST /api/trumpet
  *
- * A) SendTrumpet engagement → Attio Company/Person/Notes
+ * A) SendTrumpet engagement → Attio Company/Person/GTM Signals
  *    Docs: https://www.sendtrumpet.app/docs/webhooks
+ *    Signals: first pod visit, 3+ visits, file download, widget link copy
  *
  * B) Attio record.created (Companies) → create SendTrumpet Pod
  *    "{Company Name} <> Accton", then set sendtrumpet_pod_url
@@ -18,6 +19,8 @@
 // Attio attribute slugs on Companies
 const ATTIO_POD_URL_ATTRIBUTE = "sendtrumpet_pod_url";
 const ATTIO_LAST_POD_ACTIVITY_ATTRIBUTE = "last_pod_activity";
+const ATTIO_GTM_SIGNAL_OBJECT = "gtm_signals";
+const GTM_SIGNAL_SOURCE = "trumpet";
 const POD_NAME_SUFFIX =
   process.env.TRUMPET_POD_NAME_SUFFIX?.trim() || " <> Accton";
 
@@ -26,9 +29,18 @@ const ATTIO_COMPANY_POD_PROVISIONING_ENABLED = false;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const NOTE_EVENTS = new Set([
+const SIGNAL_TYPE_FIRST_VISIT = "visited a pod for the first time";
+const SIGNAL_TYPE_THREE_VISITS = "visited a pod 3 times";
+const SIGNAL_TYPE_DOWNLOAD = "downloaded assets from a pod";
+const SIGNAL_TYPE_WIDGET_LINK = "copied a link to a widget in a pod";
+
+/** Appended to the first-visit signal name after the 2nd view (no signal created). */
+const FIRST_VISIT_SEEN_SECOND_MARKER = " | v2";
+
+const SIGNAL_EVENTS = new Set([
   "event.pod_is_viewed",
   "event.file_downloaded",
+  "event.widget_link_copied",
 ]);
 
 /**
@@ -154,60 +166,379 @@ function extractViewerNameFromContext(context) {
   return walk(context);
 }
 
-/**
- * Best-effort pod name from Trumpet's human-readable content string.
- * Examples:
- *   "aperez@… opened 2026-10 State of Analytics - 1"
- *   "ayopergipergi@… downloaded file.pdf in 2026-10 State of Analytics - 1"
- */
-function extractPodNameFromContent(content) {
-  if (!content || typeof content !== "string") return null;
-
-  const opened = content.match(/\sopened\s+(.+)$/i);
-  if (opened?.[1]) return opened[1].trim();
-
-  const downloadedIn = content.match(/\sin\s+(.+)$/i);
-  if (downloadedIn?.[1]) return downloadedIn[1].trim();
-
-  return null;
-}
-
-function buildCompanyNote(event, content) {
-  const summary = typeof content === "string" ? content.trim() : "";
-  const podName = extractPodNameFromContent(summary);
-  const podLine = podName ? `Pod:${podName}` : null;
-
-  if (event === "event.pod_is_viewed") {
-    const body = [
-      summary ? `New view - ${summary}` : "New view",
-      podLine,
-    ]
-      .filter(Boolean)
-      .join("\n");
-
-    return {
-      title: "New view",
-      content: body,
-    };
-  }
-
-  if (event === "event.file_downloaded") {
-    const body = [summary, podLine].filter(Boolean).join("\n");
-
-    return {
-      title: "File downloaded",
-      content: body || "File downloaded",
-    };
-  }
-
-  return null;
-}
-
 function attioHeaders(apiKey) {
   return {
     Authorization: `Bearer ${apiKey}`,
     "Content-Type": "application/json",
     Accept: "application/json",
+  };
+}
+
+function signalIdentityKey(viewerEmail, companyRecordId) {
+  if (viewerEmail) return viewerEmail;
+  return `company:${companyRecordId}`;
+}
+
+function firstVisitSignalName(identityKey, podId, eventId) {
+  const base = `${SIGNAL_TYPE_FIRST_VISIT} - ${identityKey} - ${podId}`;
+  return eventId ? `${base} - ${eventId}` : base;
+}
+
+function firstVisitNamePrefix(identityKey, podId) {
+  return `${SIGNAL_TYPE_FIRST_VISIT} - ${identityKey} - ${podId}`;
+}
+
+function uniqueSignalName(signalType, identityKey, podId, eventId) {
+  const suffix = eventId || new Date().toISOString();
+  return `${signalType} - ${identityKey} - ${podId} - ${suffix}`;
+}
+
+function signalNameHasSecondVisitMarker(name) {
+  return typeof name === "string" && name.includes(FIRST_VISIT_SEEN_SECOND_MARKER);
+}
+
+function signalNameValue(record) {
+  return record?.values?.name?.[0]?.value ?? null;
+}
+
+async function findGtmSignalByName(apiKey, signalName) {
+  const response = await fetch(
+    `https://api.attio.com/v2/objects/${ATTIO_GTM_SIGNAL_OBJECT}/records/query`,
+    {
+      method: "POST",
+      headers: attioHeaders(apiKey),
+      body: JSON.stringify({
+        filter: {
+          name: signalName,
+        },
+        limit: 1,
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    const error = new Error("Attio GTM Signal query failed");
+    error.status = response.status;
+    error.details = errorText;
+    throw error;
+  }
+
+  const result = await response.json();
+  return result.data?.[0] ?? null;
+}
+
+function pickFirstVisitRecord(records, prefix) {
+  return (
+    (records ?? []).find((record) => {
+      const name = signalNameValue(record);
+      return typeof name === "string" && name.startsWith(prefix);
+    }) ?? null
+  );
+}
+
+/**
+ * Find the first-visit signal for identity+pod, including after the v2 name patch.
+ */
+async function findFirstVisitSignal(apiKey, identityKey, podId) {
+  const prefix = firstVisitNamePrefix(identityKey, podId);
+
+  // Prefer $contains (name gains " | v2:…" after the second visit).
+  const containsFilters = [
+    { name: { $contains: prefix } },
+    { name: { value: { $contains: prefix } } },
+  ];
+
+  let lastError = null;
+  let containsAccepted = false;
+
+  for (const filter of containsFilters) {
+    const response = await fetch(
+      `https://api.attio.com/v2/objects/${ATTIO_GTM_SIGNAL_OBJECT}/records/query`,
+      {
+        method: "POST",
+        headers: attioHeaders(apiKey),
+        body: JSON.stringify({
+          filter,
+          limit: 5,
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      lastError = {
+        status: response.status,
+        details: await response.text(),
+      };
+      continue;
+    }
+
+    containsAccepted = true;
+    const result = await response.json();
+    const match = pickFirstVisitRecord(result.data, prefix);
+    if (match) return match;
+  }
+
+  if (!containsAccepted && lastError) {
+    const error = new Error("Attio GTM Signal first-visit query failed");
+    error.status = lastError.status;
+    error.details = lastError.details;
+    throw error;
+  }
+
+  // Fallback: exact prefix name (no event id / marker).
+  return findGtmSignalByName(apiKey, prefix);
+}
+
+async function markFirstVisitSeenSecond(apiKey, recordId, currentName, eventId) {
+  if (signalNameHasSecondVisitMarker(currentName)) {
+    return { alreadyMarked: true };
+  }
+
+  const markedName = eventId
+    ? `${currentName}${FIRST_VISIT_SEEN_SECOND_MARKER}:${eventId}`
+    : `${currentName}${FIRST_VISIT_SEEN_SECOND_MARKER}`;
+
+  const response = await fetch(
+    `https://api.attio.com/v2/objects/${ATTIO_GTM_SIGNAL_OBJECT}/records/${recordId}`,
+    {
+      method: "PATCH",
+      headers: attioHeaders(apiKey),
+      body: JSON.stringify({
+        data: {
+          values: {
+            name: markedName,
+          },
+        },
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    const error = new Error("Attio GTM Signal visit marker update failed");
+    error.status = response.status;
+    error.details = errorText;
+    throw error;
+  }
+
+  return response.json();
+}
+
+async function createGtmSignal(apiKey, {
+  signalName,
+  signalType,
+  level,
+  occurredAt,
+  personRecordId,
+  companyRecordId,
+}) {
+  const values = {
+    name: signalName,
+    source: { option: GTM_SIGNAL_SOURCE },
+    level: { option: level },
+    signal_type: { option: signalType },
+    occurred_at: occurredAt,
+  };
+
+  if (personRecordId) {
+    values.person = [
+      {
+        target_object: "people",
+        target_record_id: personRecordId,
+      },
+    ];
+  }
+
+  if (companyRecordId) {
+    values.company = [
+      {
+        target_object: "companies",
+        target_record_id: companyRecordId,
+      },
+    ];
+  }
+
+  const response = await fetch(
+    `https://api.attio.com/v2/objects/${ATTIO_GTM_SIGNAL_OBJECT}/records`,
+    {
+      method: "POST",
+      headers: attioHeaders(apiKey),
+      body: JSON.stringify({
+        data: { values },
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    const error = new Error("Attio GTM Signal create failed");
+    error.status = response.status;
+    error.details = errorText;
+    throw error;
+  }
+
+  return response.json();
+}
+
+/**
+ * Visit rules (per person+pod, or company+pod when no email):
+ * 1st → "visited a pod for the first time"
+ * 2nd → skip (mark first-visit signal name with | v2)
+ * 3rd+ → "visited a pod 3 times" each time
+ */
+async function resolvePodVisitSignal(apiKey, {
+  identityKey,
+  podId,
+  eventId,
+  level,
+  occurredAt,
+  personRecordId,
+  companyRecordId,
+}) {
+  const firstSignal = await findFirstVisitSignal(apiKey, identityKey, podId);
+  const firstName = signalNameValue(firstSignal);
+
+  // Same webhook event already applied to the first-visit record.
+  if (
+    firstName &&
+    eventId &&
+    (firstName.includes(` - ${eventId}`) ||
+      firstName.includes(`${FIRST_VISIT_SEEN_SECOND_MARKER}:${eventId}`))
+  ) {
+    return {
+      action: "exists",
+      visitNumber: signalNameHasSecondVisitMarker(firstName) ? 2 : 1,
+      signalType: SIGNAL_TYPE_FIRST_VISIT,
+      signalName: firstName,
+      recordId: firstSignal.id?.record_id ?? null,
+      level,
+    };
+  }
+
+  if (!firstSignal) {
+    const signalName = firstVisitSignalName(identityKey, podId, eventId);
+    const created = await createGtmSignal(apiKey, {
+      signalName,
+      signalType: SIGNAL_TYPE_FIRST_VISIT,
+      level,
+      occurredAt,
+      personRecordId,
+      companyRecordId,
+    });
+
+    return {
+      action: "created",
+      visitNumber: 1,
+      signalType: SIGNAL_TYPE_FIRST_VISIT,
+      signalName,
+      recordId: created.data?.id?.record_id ?? null,
+      level,
+    };
+  }
+
+  const firstRecordId = firstSignal.id?.record_id ?? null;
+  const resolvedFirstName =
+    firstName ?? firstVisitNamePrefix(identityKey, podId);
+
+  if (!signalNameHasSecondVisitMarker(resolvedFirstName)) {
+    await markFirstVisitSeenSecond(
+      apiKey,
+      firstRecordId,
+      resolvedFirstName,
+      eventId
+    );
+
+    return {
+      action: "skipped",
+      visitNumber: 2,
+      reason: "Second visit does not create a GTM Signal",
+      firstVisitRecordId: firstRecordId,
+      level,
+    };
+  }
+
+  const signalName = uniqueSignalName(
+    SIGNAL_TYPE_THREE_VISITS,
+    identityKey,
+    podId,
+    eventId
+  );
+
+  const existing = await findGtmSignalByName(apiKey, signalName);
+  if (existing) {
+    return {
+      action: "exists",
+      visitNumber: "3+",
+      signalType: SIGNAL_TYPE_THREE_VISITS,
+      signalName,
+      recordId: existing.id?.record_id ?? null,
+      level,
+    };
+  }
+
+  const created = await createGtmSignal(apiKey, {
+    signalName,
+    signalType: SIGNAL_TYPE_THREE_VISITS,
+    level,
+    occurredAt,
+    personRecordId,
+    companyRecordId,
+  });
+
+  return {
+    action: "created",
+    visitNumber: "3+",
+    signalType: SIGNAL_TYPE_THREE_VISITS,
+    signalName,
+    recordId: created.data?.id?.record_id ?? null,
+    level,
+  };
+}
+
+async function createEngagementGtmSignal(apiKey, {
+  signalType,
+  identityKey,
+  podId,
+  eventId,
+  level,
+  occurredAt,
+  personRecordId,
+  companyRecordId,
+}) {
+  const signalName = uniqueSignalName(
+    signalType,
+    identityKey,
+    podId,
+    eventId
+  );
+
+  const existing = await findGtmSignalByName(apiKey, signalName);
+  if (existing) {
+    return {
+      action: "exists",
+      signalType,
+      signalName,
+      recordId: existing.id?.record_id ?? null,
+      level,
+    };
+  }
+
+  const created = await createGtmSignal(apiKey, {
+    signalName,
+    signalType,
+    level,
+    occurredAt,
+    personRecordId,
+    companyRecordId,
+  });
+
+  return {
+    action: "created",
+    signalType,
+    signalName,
+    recordId: created.data?.id?.record_id ?? null,
+    level,
   };
 }
 
@@ -330,38 +661,6 @@ async function createPersonWithCompany(apiKey, email, companyRecordId, fullName)
   if (!response.ok) {
     const errorText = await response.text();
     const error = new Error("Attio people create failed");
-    error.status = response.status;
-    error.details = errorText;
-    throw error;
-  }
-
-  return response.json();
-}
-
-async function createCompanyNote(apiKey, companyRecordId, note, createdAt) {
-  const payload = {
-    parent_object: "companies",
-    parent_record_id: companyRecordId,
-    title: note.title,
-    format: "plaintext",
-    content: note.content,
-  };
-
-  if (createdAt) {
-    payload.created_at = createdAt;
-  }
-
-  const response = await fetch("https://api.attio.com/v2/notes", {
-    method: "POST",
-    headers: attioHeaders(apiKey),
-    body: JSON.stringify({
-      data: payload,
-    }),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    const error = new Error("Attio note create failed");
     error.status = response.status;
     error.details = errorText;
     throw error;
@@ -771,15 +1070,14 @@ export default async function handler(req, res) {
     const data = body.data ?? {};
     const podId = data.pod ?? null;
     const event = body.event ?? data.type ?? null;
+    const eventId = body.id ?? null;
     const activityDate = activityDateFromWebhook(body.created);
     const viewerEmail = normalizeViewerEmail(data.viewer);
     const viewerName = extractViewerNameFromContext(data.context);
-    const notePayload = NOTE_EVENTS.has(event)
-      ? buildCompanyNote(event, data.content)
-      : null;
+    const shouldCreateSignal = SIGNAL_EVENTS.has(event);
 
     console.log("Trumpet webhook received", {
-      eventId: body.id,
+      eventId,
       event,
       created: body.created,
       activityDate,
@@ -790,7 +1088,7 @@ export default async function handler(req, res) {
       viewer: data.viewer ?? null,
       viewerEmail,
       viewerName,
-      notePayload,
+      shouldCreateSignal,
       crmType: data.crm?.type ?? null,
       crmObject: data.crm?.object ?? null,
       crmId: data.crm?.id ?? null,
@@ -940,42 +1238,74 @@ export default async function handler(req, res) {
       }
     }
 
-    let noteResult = {
+    const personRecordId =
+      personResult.action === "exists" || personResult.action === "created"
+        ? personResult.recordId
+        : null;
+    const level = personRecordId ? "person" : "company";
+    const identityKey = signalIdentityKey(viewerEmail, company.recordId);
+
+    let signalResult = {
       action: "skipped",
-      reason: notePayload
+      reason: shouldCreateSignal
         ? null
-        : "Event type not configured for Company notes",
+        : "Event type not configured for GTM Signals",
     };
 
-    if (notePayload) {
+    if (shouldCreateSignal) {
       try {
-        const createdNote = await createCompanyNote(
-          apiKey,
-          company.recordId,
-          notePayload,
-          activityDate
-        );
+        if (event === "event.pod_is_viewed") {
+          signalResult = await resolvePodVisitSignal(apiKey, {
+            identityKey,
+            podId,
+            eventId,
+            level,
+            occurredAt: activityDate,
+            personRecordId,
+            companyRecordId: company.recordId,
+          });
+        } else if (event === "event.file_downloaded") {
+          signalResult = await createEngagementGtmSignal(apiKey, {
+            signalType: SIGNAL_TYPE_DOWNLOAD,
+            identityKey,
+            podId,
+            eventId,
+            level,
+            occurredAt: activityDate,
+            personRecordId,
+            companyRecordId: company.recordId,
+          });
+        } else if (event === "event.widget_link_copied") {
+          signalResult = await createEngagementGtmSignal(apiKey, {
+            signalType: SIGNAL_TYPE_WIDGET_LINK,
+            identityKey,
+            podId,
+            eventId,
+            level,
+            occurredAt: activityDate,
+            personRecordId,
+            companyRecordId: company.recordId,
+          });
+        }
 
-        noteResult = {
-          action: "created",
-          noteId: createdNote.data?.id?.note_id ?? null,
-          title: notePayload.title,
-          content: notePayload.content,
-        };
-
-        console.log("Attio Company note created", noteResult);
+        console.log("Attio GTM Signal result", signalResult);
       } catch (error) {
-        console.error("Attio Company note create error:", {
+        console.error("Attio GTM Signal error:", {
           status: error.status,
           details: error.details,
+          event,
+          identityKey,
+          podId,
           companyRecordId: company.recordId,
-          notePayload,
+          personRecordId,
+          level,
         });
 
-        noteResult = {
+        signalResult = {
           action: "error",
-          title: notePayload.title,
-          error: "Failed to create Company note in Attio",
+          event,
+          error: "Failed to create GTM Signal in Attio",
+          details: error.details ?? null,
         };
       }
     }
@@ -984,7 +1314,7 @@ export default async function handler(req, res) {
       return res.status(502).json({
         received: true,
         event,
-        eventId: body.id ?? null,
+        eventId,
         podId,
         companyMatched: true,
         matchCount: matches.length,
@@ -993,14 +1323,14 @@ export default async function handler(req, res) {
         companyUpdated: false,
         error: "Failed to update Last Pod Activity date",
         person: personResult,
-        note: noteResult,
+        signal: signalResult,
       });
     }
 
     return res.status(200).json({
       received: true,
       event,
-      eventId: body.id ?? null,
+      eventId,
       podId,
       companyMatched: true,
       matchCount: matches.length,
@@ -1008,7 +1338,7 @@ export default async function handler(req, res) {
       activityDate,
       companyUpdated: true,
       person: personResult,
-      note: noteResult,
+      signal: signalResult,
     });
   } catch (error) {
     console.error("Trumpet webhook processing failed", error);
