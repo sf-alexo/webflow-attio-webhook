@@ -10,6 +10,7 @@ const MAX_RETRIES = 4;
 const MAX_BACKOFF_MS = 30_000;
 const DATASET_PAGE_SIZE = 1000;
 const MAX_ERROR_DETAILS_LENGTH = 500;
+const MAX_LOGGED_RECORDS = 50;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -134,6 +135,21 @@ async function processDataset({ runId, actorId, datasetId, items }) {
     datasetId,
     recordCount: items.length,
   });
+
+  const logged = items.slice(0, MAX_LOGGED_RECORDS);
+  logged.forEach((item, index) => {
+    console.log(
+      `Apify record ${index + 1}/${items.length} (run ${runId}):`,
+      JSON.stringify(item)
+    );
+  });
+
+  if (items.length > logged.length) {
+    console.log(
+      `Apify records ${logged.length + 1}-${items.length} not logged (limit ${MAX_LOGGED_RECORDS})`,
+      { runId, datasetId }
+    );
+  }
 }
 
 function secretsMatch(expected, provided) {
