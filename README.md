@@ -14,25 +14,20 @@ Route: `POST /api/apify`.
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `APIFY_TOKEN` | yes | Apify API token. Used to read datasets and the run-state key-value store. |
+| `APIFY_TOKEN` | yes | Apify API token used to read datasets. |
 | `APIFY_WEBHOOK_SECRET` | no | When set, requests must send it in the `x-apify-webhook-secret` header or `?secret=` query param. Unauthenticated if empty. |
 | `APIFY_ACTOR_ID` | no | Defaults to `W8d8UfknsLkjHFuSN`. Webhooks for other actors are ignored. |
-| `APIFY_STATE_STORE_NAME` | no | Named Apify key-value store used for run deduplication. Defaults to `gtm-apify-ingestion`. |
 
 ### Responses
 
-- `200` - ingested, duplicate (run already ingested), or intentionally ignored
-  (other event type or actor).
+- `200` - ingested, or intentionally ignored (other event type or actor).
 - `400` - invalid JSON or missing run ID / dataset ID.
 - `401` - invalid webhook secret.
-- `409` - the same run is currently being ingested; Apify retries later.
-- `502` - Apify API or downstream processing failed; the run is marked
-  `failed` and Apify's retry re-ingests it.
+- `502` - Apify API or downstream processing failed; Apify retries the
+  delivery.
 
-Run state is stored per run (`run-<runId>`) in the Apify key-value store as
-`processing`, `completed` or `failed`. A run is marked `completed` only after
-the full download and processing succeed. A `processing` entry older than
-10 minutes is treated as abandoned and retried.
+Runs are not deduplicated: every delivery of the same run downloads and
+processes the dataset again.
 
 ### Apify webhook setup
 
