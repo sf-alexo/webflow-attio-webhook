@@ -2,7 +2,8 @@ import { timingSafeEqual } from "node:crypto";
 
 const APIFY_API_BASE = "https://api.apify.com";
 const SUCCEEDED_EVENT = "ACTOR.RUN.SUCCEEDED";
-const DEFAULT_ACTOR_ID = "W8d8UfknsLkjHFuSN";
+const DEFAULT_DATA_MINDS_ACTOR_ID = "W8d8UfknsLkjHFuSN";
+const DEFAULT_HARVEST_COMMENTS_ACTOR_ID = "ZI6ykbLlGS3APaPE8";
 const SECRET_HEADER = "x-apify-webhook-secret";
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -42,7 +43,7 @@ function retryDelayMs(attempt, retryAfterHeader) {
   return Math.min(500 * 2 ** attempt, MAX_BACKOFF_MS);
 }
 
-async function apifyRequest(token, path, { query } = {}) {
+async function apifyRequest(token, path, { method = "GET", query, body } = {}) {
   const url = new URL(path, APIFY_API_BASE);
   for (const [key, value] of Object.entries(query ?? {})) {
     url.searchParams.set(key, String(value));
@@ -52,6 +53,9 @@ async function apifyRequest(token, path, { query } = {}) {
     Authorization: `Bearer ${token}`,
     Accept: "application/json",
   };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
 
   let lastError;
   let retryAfter = null;
@@ -65,7 +69,12 @@ async function apifyRequest(token, path, { query } = {}) {
 
     let response;
     try {
-      response = await fetch(url, { headers, signal: controller.signal });
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
     } catch (cause) {
       lastError = apifyError(
         cause?.name === "AbortError"
@@ -85,7 +94,7 @@ async function apifyRequest(token, path, { query } = {}) {
     }
 
     const details = await response.text().catch(() => null);
-    lastError = apifyError(`Apify API GET ${url.pathname} failed`, {
+    lastError = apifyError(`Apify API ${method} ${url.pathname} failed`, {
       status: response.status,
       details,
     });
@@ -299,7 +308,7 @@ async function createGtmSignal(apiKey, {
   return result.data ?? null;
 }
 
-function extractComments(items) {
+function extractDataMindsComments(items) {
   const comments = [];
   const seen = new Set();
 
@@ -309,7 +318,8 @@ function extractComments(items) {
     for (const comment of post.comments) {
       const commentId = comment?.id ? String(comment.id) : null;
       const author = comment?.author ?? {};
-      const slug = linkedinSlugFromUrl(author.url) ?? author.slug?.toLowerCase() ?? null;
+      const slug =
+        linkedinSlugFromUrl(author.url) ?? author.slug?.toLowerCase() ?? null;
 
       let skipReason = null;
       if (!commentId) skipReason = "missing_comment_id";
@@ -332,6 +342,99 @@ function extractComments(items) {
   }
 
   return comments;
+}
+
+// harvestapi/linkedin-post-comments: one flat record per comment.
+function extractHarvestComments(items) {
+  const comments = [];
+  const seen = new Set();
+
+  for (const item of items) {
+    const commentId = item?.id ? String(item.id) : null;
+    const actor = item?.actor ?? {};
+    const slug = linkedinSlugFromUrl(actor.linkedinUrl);
+
+    let skipReason = null;
+    if (!commentId) skipReason = "missing_comment_id";
+    else if (seen.has(commentId)) skipReason = "duplicate_comment";
+    else if (actor.author === true) skipReason = "post_author_comment";
+    else if (actor.type && actor.type !== "profile") {
+      skipReason = "author_not_person";
+    } else if (!slug) skipReason = "missing_linkedin_profile";
+
+    if (commentId) seen.add(commentId);
+
+    comments.push({
+      commentId,
+      commentUrl: item?.linkedinUrl ?? null,
+      postUrl: item?.query?.post ?? null,
+      authorName: actor.name?.trim() || null,
+      slug,
+      skipReason,
+    });
+  }
+
+  return comments;
+}
+
+function truncatedPostUrls(items) {
+  const urls = [];
+  const seen = new Set();
+
+  for (const post of items) {
+    const url = typeof post?.url === "string" ? post.url.trim() : "";
+    if (!url || seen.has(url)) continue;
+
+    const scraped = Array.isArray(post.comments) ? post.comments.length : 0;
+    const reported =
+      typeof post.engagement?.comments === "number"
+        ? post.engagement.comments
+        : null;
+    const truncated =
+      post.commentsTruncated === true ||
+      (reported !== null && reported > scraped);
+
+    if (!truncated) continue;
+
+    seen.add(url);
+    urls.push(url);
+  }
+
+  return urls;
+}
+
+async function startCommentsEnrichment(token, taskId, postUrls, { runId } = {}) {
+  if (!taskId) {
+    console.warn("APIFY_COMMENTS_TASK_ID is not set; skipping comments enrichment", {
+      runId,
+      postCount: postUrls.length,
+    });
+    return null;
+  }
+
+  if (postUrls.length === 0) {
+    console.log("No truncated posts; skipping comments enrichment", { runId });
+    return null;
+  }
+
+  const result = await apifyRequest(
+    token,
+    `/v2/actor-tasks/${encodeURIComponent(taskId)}/runs`,
+    {
+      method: "POST",
+      body: { posts: postUrls },
+    }
+  );
+
+  const enrichmentRunId = result?.data?.id ?? null;
+  console.log("Started harvestapi comments enrichment", {
+    runId,
+    taskId,
+    enrichmentRunId,
+    postCount: postUrls.length,
+  });
+
+  return enrichmentRunId;
 }
 
 async function createCommentSignal(apiKey, comment) {
@@ -387,15 +490,25 @@ async function createCommentSignal(apiKey, comment) {
 }
 
 /**
- * Entry point for downstream processing of a completed Data Minds LinkedIn
- * Post Scraper run. Receives the original dataset records unmodified and
- * creates a GTM Signal in Attio for every comment by a LinkedIn person.
+ * Process a completed LinkedIn scraper run. Creates a GTM Signal in Attio for
+ * every comment by a LinkedIn person. For Data Minds runs with truncated
+ * comment threads, starts the harvestapi comments task with those post URLs.
  *
  * Throwing here makes the webhook respond with an error so Apify retries the
  * delivery. Signals are looked up by name before creation, so retries do not
  * duplicate them.
  */
-async function processDataset({ runId, actorId, datasetId, items, attioApiKey }) {
+async function processDataset({
+  runId,
+  actorId,
+  datasetId,
+  items,
+  attioApiKey,
+  apifyToken,
+  commentsTaskId,
+  dataMindsActorId,
+  harvestCommentsActorId,
+}) {
   console.log("Apify dataset ready for processing", {
     runId,
     actorId,
@@ -418,14 +531,21 @@ async function processDataset({ runId, actorId, datasetId, items, attioApiKey })
     );
   }
 
-  const comments = extractComments(items);
+  const isHarvest = actorId === harvestCommentsActorId;
+  const comments = isHarvest
+    ? extractHarvestComments(items)
+    : extractDataMindsComments(items);
+
   const summary = {
+    source: isHarvest ? "harvestapi" : "data_minds",
     commentsSeen: comments.length,
     signalsCreated: 0,
     signalsExisting: 0,
     peopleCreated: 0,
     skipped: 0,
     failed: 0,
+    enrichmentRunId: null,
+    enrichmentPosts: 0,
   };
 
   for (const comment of comments) {
@@ -438,7 +558,10 @@ async function processDataset({ runId, actorId, datasetId, items, attioApiKey })
 
     if (comment.skipReason) {
       summary.skipped += 1;
-      console.log("LinkedIn comment skipped", { ...context, reason: comment.skipReason });
+      console.log("LinkedIn comment skipped", {
+        ...context,
+        reason: comment.skipReason,
+      });
       continue;
     }
 
@@ -480,7 +603,11 @@ async function processDataset({ runId, actorId, datasetId, items, attioApiKey })
     }
   }
 
-  console.log("LinkedIn comment GTM Signals summary", { runId, datasetId, ...summary });
+  console.log("LinkedIn comment GTM Signals summary", {
+    runId,
+    datasetId,
+    ...summary,
+  });
 
   if (summary.failed > 0) {
     const error = new Error(
@@ -488,6 +615,30 @@ async function processDataset({ runId, actorId, datasetId, items, attioApiKey })
     );
     error.summary = summary;
     throw error;
+  }
+
+  if (actorId === dataMindsActorId) {
+    const postUrls = truncatedPostUrls(items);
+    summary.enrichmentPosts = postUrls.length;
+    try {
+      summary.enrichmentRunId = await startCommentsEnrichment(
+        apifyToken,
+        commentsTaskId,
+        postUrls,
+        { runId }
+      );
+    } catch (error) {
+      console.error("Failed to start comments enrichment", {
+        runId,
+        postCount: postUrls.length,
+        ...errorSummary(error),
+      });
+      const startError = new Error("Failed to start comments enrichment");
+      startError.summary = summary;
+      startError.status = error.status;
+      startError.details = error.details;
+      throw startError;
+    }
   }
 
   return summary;
@@ -552,9 +703,18 @@ export default async function handler(req, res) {
   const runId = resource.id ?? eventData.actorRunId ?? null;
   const actorId = resource.actId ?? eventData.actorId ?? null;
   const datasetId = resource.defaultDatasetId ?? null;
-  const expectedActorId = process.env.APIFY_ACTOR_ID || DEFAULT_ACTOR_ID;
+  const dataMindsActorId =
+    process.env.APIFY_ACTOR_ID || DEFAULT_DATA_MINDS_ACTOR_ID;
+  const harvestCommentsActorId =
+    process.env.APIFY_COMMENTS_ACTOR_ID || DEFAULT_HARVEST_COMMENTS_ACTOR_ID;
+  const knownActorIds = new Set([dataMindsActorId, harvestCommentsActorId]);
 
-  console.log("Apify webhook received", { eventType, runId, actorId, datasetId });
+  console.log("Apify webhook received", {
+    eventType,
+    runId,
+    actorId,
+    datasetId,
+  });
 
   if (eventType !== SUCCEEDED_EVENT) {
     return res
@@ -562,7 +722,7 @@ export default async function handler(req, res) {
       .json({ ignored: true, reason: "event type not handled" });
   }
 
-  if (actorId !== expectedActorId) {
+  if (!knownActorIds.has(actorId)) {
     console.warn("Apify webhook ignored: unexpected actor", { actorId, runId });
     return res.status(200).json({ ignored: true, reason: "unexpected actor" });
   }
@@ -601,6 +761,10 @@ export default async function handler(req, res) {
       datasetId,
       items,
       attioApiKey,
+      apifyToken: token,
+      commentsTaskId: process.env.APIFY_COMMENTS_TASK_ID || null,
+      dataMindsActorId,
+      harvestCommentsActorId,
     });
   } catch (error) {
     console.error("Apify dataset ingestion failed", {
