@@ -23,8 +23,8 @@ For every comment (Data Minds nested `comments[]`, or harvestapi flat rows):
   a LinkedIn `/in/<slug>` profile URL.
 - The author is matched to an Attio Person by the `linkedin` attribute
   (exact profile slug). If not found, a Person is created with the name and
-  `https://www.linkedin.com/in/<slug>`. Multiple matches are logged and
-  skipped.
+  `https://www.linkedin.com/in/<slug>`. If several People share that slug, one
+  signal is created per Person (name includes the person record id).
 - A GTM Signal is created: name
   `commented on a LinkedIn post - <slug> - <commentId>`, source `linkedin`,
   level `person`, signal type "commented on a LinkedIn post", `details` set

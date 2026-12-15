@@ -437,9 +437,30 @@ async function startCommentsEnrichment(token, taskId, postUrls, { runId } = {}) 
   return enrichmentRunId;
 }
 
-async function createCommentSignal(apiKey, comment) {
-  const { commentId, commentUrl, postUrl, slug, authorName } = comment;
-  const signalName = `${GTM_SIGNAL_NAME_PREFIX} - ${slug} - ${commentId}`;
+function commentSignalName(slug, commentId, personRecordId = null) {
+  const base = `${GTM_SIGNAL_NAME_PREFIX} - ${slug} - ${commentId}`;
+  // Append person id only when several Attio People share the same LinkedIn
+  // slug, so each gets a distinct signal and retries stay idempotent.
+  return personRecordId ? `${base} - ${personRecordId}` : base;
+}
+
+async function ensureCommentSignalForPerson(
+  apiKey,
+  comment,
+  person,
+  { personCreated = false, disambiguate = false } = {}
+) {
+  const { commentId, commentUrl, postUrl, slug } = comment;
+  const personRecordId = person?.id?.record_id;
+  if (!personRecordId) {
+    throw new Error("Attio person record id missing");
+  }
+
+  const signalName = commentSignalName(
+    slug,
+    commentId,
+    disambiguate ? personRecordId : null
+  );
 
   const existing = await findGtmSignalByName(apiKey, signalName);
   if (existing) {
@@ -447,28 +468,10 @@ async function createCommentSignal(apiKey, comment) {
       action: "exists",
       signalName,
       recordId: existing.id?.record_id ?? null,
+      personRecordId,
+      companyRecordId: companyRecordIdFromPerson(person),
+      personCreated: false,
     };
-  }
-
-  const people = await findPeopleByLinkedinSlug(apiKey, slug);
-  if (people.length > 1) {
-    return {
-      action: "skipped",
-      reason: "multiple_people_matched",
-      matchCount: people.length,
-    };
-  }
-
-  let person = people[0] ?? null;
-  let personCreated = false;
-  if (!person) {
-    person = await createLinkedinPerson(apiKey, { slug, name: authorName });
-    personCreated = true;
-  }
-
-  const personRecordId = person?.id?.record_id;
-  if (!personRecordId) {
-    throw new Error("Attio person record id missing");
   }
 
   const companyRecordId = companyRecordIdFromPerson(person);
@@ -487,6 +490,45 @@ async function createCommentSignal(apiKey, comment) {
     companyRecordId,
     personCreated,
   };
+}
+
+// Returns one result per Attio Person matched (or created) for the commenter.
+async function createCommentSignals(apiKey, comment) {
+  const { slug, authorName } = comment;
+  const people = await findPeopleByLinkedinSlug(apiKey, slug);
+
+  if (people.length === 0) {
+    const person = await createLinkedinPerson(apiKey, {
+      slug,
+      name: authorName,
+    });
+    return [
+      await ensureCommentSignalForPerson(apiKey, comment, person, {
+        personCreated: true,
+      }),
+    ];
+  }
+
+  if (people.length === 1) {
+    return [await ensureCommentSignalForPerson(apiKey, comment, people[0])];
+  }
+
+  console.log("LinkedIn comment matched multiple Attio people; creating signals for each", {
+    slug,
+    commentId: comment.commentId,
+    matchCount: people.length,
+    personRecordIds: people.map((person) => person?.id?.record_id ?? null),
+  });
+
+  const results = [];
+  for (const person of people) {
+    results.push(
+      await ensureCommentSignalForPerson(apiKey, comment, person, {
+        disambiguate: true,
+      })
+    );
+  }
+  return results;
 }
 
 /**
@@ -566,33 +608,36 @@ async function processDataset({
     }
 
     try {
-      const result = await createCommentSignal(attioApiKey, comment);
+      const results = await createCommentSignals(attioApiKey, comment);
 
-      if (result.action === "created") {
-        summary.signalsCreated += 1;
-        if (result.personCreated) summary.peopleCreated += 1;
-        console.log("Attio GTM Signal created for LinkedIn comment", {
-          ...context,
-          name: result.signalName,
-          recordId: result.recordId,
-          personRecordId: result.personRecordId,
-          companyRecordId: result.companyRecordId,
-          personCreated: result.personCreated,
-        });
-      } else if (result.action === "exists") {
-        summary.signalsExisting += 1;
-        console.log("Attio GTM Signal already exists; skipping create", {
-          ...context,
-          name: result.signalName,
-          recordId: result.recordId,
-        });
-      } else {
-        summary.skipped += 1;
-        console.warn("LinkedIn comment skipped", {
-          ...context,
-          reason: result.reason,
-          matchCount: result.matchCount,
-        });
+      for (const result of results) {
+        if (result.action === "created") {
+          summary.signalsCreated += 1;
+          if (result.personCreated) summary.peopleCreated += 1;
+          console.log("Attio GTM Signal created for LinkedIn comment", {
+            ...context,
+            name: result.signalName,
+            recordId: result.recordId,
+            personRecordId: result.personRecordId,
+            companyRecordId: result.companyRecordId,
+            personCreated: result.personCreated,
+          });
+        } else if (result.action === "exists") {
+          summary.signalsExisting += 1;
+          console.log("Attio GTM Signal already exists; skipping create", {
+            ...context,
+            name: result.signalName,
+            recordId: result.recordId,
+            personRecordId: result.personRecordId ?? null,
+          });
+        } else {
+          summary.skipped += 1;
+          console.warn("LinkedIn comment skipped", {
+            ...context,
+            reason: result.reason,
+            matchCount: result.matchCount,
+          });
+        }
       }
     } catch (error) {
       summary.failed += 1;
